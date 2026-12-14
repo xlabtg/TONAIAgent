@@ -5,7 +5,7 @@
  *   - OFAC SDN (US Office of Foreign Assets Control)
  *   - EU Consolidated Sanctions List
  *   - UN Security Council Consolidated List
- *   - UK HM Treasury Consolidated List
+ *   - UK HM Treasury Consolidated List (OFSI ConList.csv layout; see LIST_SOURCES)
  *
  * Stores a versioned, checksummed snapshot in durable storage and alerts
  * when a refresh has not succeeded for more than 48 hours.
@@ -115,8 +115,13 @@ const LIST_SOURCES: UrlConfig[] = [
     format: 'un_xml',
   },
   {
+    // OFSI closed its Consolidated List on 28 January 2026 and
+    // ofsistorage.blob.core.windows.net/publishlive/2022format/ConList.csv now
+    // answers HTTP 409. This is the same ConList.csv layout rebuilt daily from
+    // the official UK Sanctions List (FCDO, Open Government Licence v3.0),
+    // asset-freeze entries only, as OFSI's list was.
     list: 'uk_hm_treasury',
-    url: 'https://ofsistorage.blob.core.windows.net/publishlive/2022format/ConList.csv',
+    url: 'https://github.com/Mattbusel/ofsi-conlist-compat/releases/latest/download/ConList.csv',
     format: 'uk_csv',
   },
 ];
@@ -242,34 +247,43 @@ function parseUnXml(content: string): ParsedEntry[] {
   return entries;
 }
 
-function parseUkCsv(content: string): ParsedEntry[] {
+// Column positions in ConList.csv (OFSI 2022 layout). Line 1 is
+// "Last Updated,DD/MM/YYYY", line 2 is the header.
+const UK_COL_GROUP_TYPE = 28;
+const UK_COL_LISTED_ON = 32;
+const UK_COL_GROUP_ID = 35;
+
+/** ConList.csv dates are DD/MM/YYYY; `new Date()` would read them as MM/DD. */
+function parseUkDate(value: string): Date {
+  const m = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(value.trim());
+  if (!m) return new Date(0);
+  const date = new Date(Date.UTC(Number(m[3]), Number(m[2]) - 1, Number(m[1])));
+  return isNaN(date.getTime()) ? new Date(0) : date;
+}
+
+export function parseUkCsv(content: string): ParsedEntry[] {
   const entries: ParsedEntry[] = [];
   const lines = content.split('\n');
 
-  for (const line of lines) {
-    if (!line.trim() || line.startsWith('Name 6')) continue;
-    const cols = splitCsvLine(line);
-    if (cols.length < 6) continue;
+  for (const raw of lines) {
+    const line = raw.replace(/\r$/, '');
+    if (!line.trim() || line.startsWith('Name 6') || line.startsWith('Last Updated,')) continue;
+    const cols = splitCsvLine(line).map((c) => c.replace(/^"|"$/g, '').trim());
+    if (cols.length <= UK_COL_GROUP_ID) continue;
 
-    const name = [cols[0], cols[1], cols[2], cols[3], cols[4], cols[5]]
-      .map((c) => c.replace(/^"|"$/g, '').trim())
-      .filter(Boolean)
-      .join(' ');
+    const name = cols.slice(0, 6).filter(Boolean).join(' ');
 
     if (!name) continue;
 
-    const groupType = (cols[6] ?? '').toLowerCase().trim().replace(/^"|"$/g, '');
+    const groupType = cols[UK_COL_GROUP_TYPE].toLowerCase();
     const entityType: ParsedEntry['entityType'] = groupType === 'individual' ? 'individual' : 'entity';
-
-    const dateStr = (cols[26] ?? '').replace(/^"|"$/g, '').trim();
-    const sanctionedSince = dateStr ? new Date(dateStr) : new Date(0);
 
     entries.push({
       entityName: name,
       entityType,
       programs: [],
       aliases: [],
-      sanctionedSince: isNaN(sanctionedSince.getTime()) ? new Date(0) : sanctionedSince,
+      sanctionedSince: parseUkDate(cols[UK_COL_LISTED_ON]),
     });
   }
 
